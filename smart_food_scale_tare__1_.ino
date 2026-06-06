@@ -31,6 +31,7 @@
 #define MQTT_USER           "smartfood"
 #define MQTT_PASS           "123456"
 #define MQTT_TOPIC_RESULT   "smart-food/device/esp32_kitchen_02/scan/result"
+#define MQTT_TOPIC_HEARTBEAT "smart-food/device/esp32_kitchen_02/status/heartbeat"
 
 // ============================================================
 //  CHÂN PHẦN CỨNG
@@ -124,6 +125,7 @@ static QueueHandle_t      mqttResultQueue = nullptr;
 static EventGroupHandle_t sysEvents       = nullptr;
 static SemaphoreHandle_t  i2cMutex        = nullptr;
 static bool hasFoodResult = false;
+volatile bool isUploading = false;
 static MqttResult currentFood;
 DNSServer dnsServer;
 AsyncWebServer asyncServer(80);
@@ -229,44 +231,46 @@ static void oledWifiDisconnected() {
     }
 }
 
-static void drawWifiIconTopRight() {
-    oled.drawCircle(114, 10, 10, WHITE);
-    oled.drawCircle(114, 10, 6, WHITE);
-    oled.fillCircle(114, 18, 2, WHITE);
-}
-
 static void oledFoodNameScroll(const char* name, int weight, int kcal) {
     static int x = 128;
     static uint32_t lastMove = 0;
 
-    if (millis() - lastMove < 80) return;
-    lastMove = millis();
-
-    if (x < -((int)strlen(name) * 18)) {
-        x = 128;
-    }
+    int nameLen = strlen(name);
+    int textWidth = nameLen * 12; // Chữ size 2 rộng khoảng 12px mỗi ký tự
 
     if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         oled.clearDisplay();
         oled.setTextColor(WHITE);
 
-        drawWifiIconTopRight();
-
-        oled.setTextSize(2);
-        oled.setCursor(x, 18);
-        oled.print(name);
-
+        // --- 1. DÒNG DƯỚI CÙNG: Hiển thị Gam và Calo ---
         oled.setTextSize(1);
         oled.setCursor(0, 54);
         oled.printf("%dg  %d kcal", weight, kcal);
 
+        // --- 2. DÒNG TRÊN: Hiển thị Tên món ăn ---
+        oled.setTextSize(2);
+        
+        if (nameLen <= 10) {
+            // NẾU TÊN NGẮN (<= 10 ký tự): Căn giữa màn hình, không chạy
+            int startX = (128 - textWidth) / 2;
+            if (startX < 0) startX = 0;
+            oled.setCursor(startX, 18);
+            oled.print(name);
+        } else {
+            // NẾU TÊN DÀI (> 10 ký tự): Cho chạy ngang (Scroll)
+            if (millis() - lastMove > 40) { // Tốc độ chạy chữ 40ms
+                lastMove = millis();
+                x -= 3;
+                if (x < -textWidth) x = 128; // Trôi hết thì lặp lại
+            }
+            oled.setCursor(x, 18);
+            oled.print(name);
+        }
+
         oled.display();
         xSemaphoreGive(i2cMutex);
     }
-
-    x -= 4;
 }
-
 // ============================================================
 //  HELPER: wifiConnect
 // ============================================================
@@ -603,6 +607,9 @@ static void onMqttMessage(char* topic, byte* payload, unsigned int len) {
 // ============================================================
 //  TASK: MQTT  (Priority 2, Core 0)
 // ============================================================
+// ============================================================
+//  TASK: MQTT (ĐÃ TÍCH HỢP HEARTBEAT CHUẨN API)
+// ============================================================
 static void taskMqtt(void* pv) {
     WiFiClientSecure ssl;
     PubSubClient     mqtt(ssl);
@@ -616,6 +623,9 @@ static void taskMqtt(void* pv) {
     snprintf(clientId, sizeof(clientId), "ESP32-%08X", (unsigned)esp_random());
 
     xEventGroupWaitBits(sysEvents, EVT_WIFI_OK, pdFALSE, pdFALSE, portMAX_DELAY);
+
+    uint32_t lastHeartbeatTime = 0; 
+    const uint32_t HEARTBEAT_INTERVAL = 30000; // 30 giây gửi 1 lần
 
     for (;;) {
         if (WiFi.status() != WL_CONNECTED) {
@@ -632,7 +642,42 @@ static void taskMqtt(void* pv) {
                 continue;
             }
         }
-        mqtt.loop();
+        
+        mqtt.loop(); 
+
+        // === GỬI HEARTBEAT ĐỊNH KỲ THEO ĐÚNG API TÀI LIỆU ===
+        if (millis() - lastHeartbeatTime >= HEARTBEAT_INTERVAL) {
+            lastHeartbeatTime = millis(); 
+
+            if (mqtt.connected()) {
+                StaticJsonDocument<256> hbDoc;
+                
+                // 1. Tạo cục JSON giống y hệt tài liệu
+                hbDoc["deviceUid"]      = DEVICE_ID;     // "esp32_kitchen_02"
+                hbDoc["batteryLevel"]   = 60;            // ESP32-CAM ko có chân đo pin, hardcode 60
+                hbDoc["wifiSsid"]       = WiFi.SSID();   // Tên WiFi đang kết nối
+                hbDoc["signalStrength"] = WiFi.RSSI();   // Cường độ sóng
+
+                // Lấy giờ thực tế và format chuẩn ISO 8601 (VD: 2026-04-02T10:30:00.000Z)
+                time_t now;
+                time(&now);
+                struct tm timeinfo;
+                gmtime_r(&now, &timeinfo);
+                char timeStr[30];
+                strftime(timeStr, sizeof(timeStr), "%Y-%m-%dT%H:%M:%S.000Z", &timeinfo);
+                hbDoc["timestamp"] = timeStr;
+
+                // 2. Đóng gói JSON
+                char hbBuffer[256];
+                serializeJson(hbDoc, hbBuffer);
+
+                // 3. Ném lên Topic của thiết bị 02
+                mqtt.publish(MQTT_TOPIC_HEARTBEAT, hbBuffer);
+                Serial.printf("[Heartbeat] ♥ Đã gửi lên %s: %s\n", MQTT_TOPIC_HEARTBEAT, hbBuffer);
+            }
+        }
+        // =====================================================
+
         vTaskDelay(pdMS_TO_TICKS(10));
     }
     vTaskDelete(nullptr);
@@ -716,21 +761,13 @@ wm.resetSettings();
         float dynTh   = fmaxf(1.0f, w * DYNAMIC_THRESH_PCT);
 
         // ĐỌC QUEUE TỪ MQTT: Nhận kết quả AI và hiển thị OLED
+        // ĐỌC QUEUE TỪ MQTT: Nhận kết quả AI
         MqttResult r;
         if (xQueueReceive(mqttResultQueue, &r, 0) == pdTRUE) {
-            state = SHOW_RESULT; 
-            char line2[24], line3[40];
-            snprintf(line2, sizeof(line2), "%dg", r.weightGram);
-            snprintf(line3, sizeof(line3), "%d kcal", r.calories);
             currentFood = r;
-hasFoodResult = true;
-state = SHOW_RESULT;
-        }
-
-        static uint32_t logT = 0;
-        if (millis() - logT > 1000) {
-            Serial.printf("[Scale] %.1f g  state=%d\n", w, (int)state);
-            logT = millis();
+            hasFoodResult = true;
+            state = SHOW_RESULT; 
+            isUploading = false; // Nhận được AI -> Tắt cờ Upload, nhả màn hình
         }
 
         if (fabsf(w - refW) > dynTh) { stableT = xTaskGetTickCount(); refW = w; }
@@ -738,54 +775,43 @@ state = SHOW_RESULT;
         char buf[20];
         snprintf(buf, sizeof(buf), "%.1f g", w);
 
-        switch (state) {
-            case IDLE:
-                sendOled("CAN NANG:", buf, "", 3);
-                if (w >= WEIGHT_THRESHOLD) {
-                    state = LOADING;
-                    stableT = xTaskGetTickCount();
-                    Serial.println("[Scale] Phát hiện vật...");
-                }
-                break;
-
-            case LOADING:
-                sendOled("DOI CHUT...", buf, "", 3);
-                if ((xTaskGetTickCount() - stableT) * portTICK_PERIOD_MS >= STABLE_MS) {
-                    if (w >= WEIGHT_THRESHOLD && fabsf(w - lastSentW) >= WEIGHT_RESEND_MIN) {
-                        Serial.printf("[Scale] Chốt %.1f g → CameraHttp\n", w);
-                        WeightCapture wc = { .weight = w };
-                        xQueueSend(weightQueue, &wc, 0);
-                        lastSentW = w;
-                        state = STABLE;
+        // === KHIẾN OLED KHÔNG BỊ NHÁY: CHỈ VẼ CÂN NẶNG KHI KHÔNG UPLOAD ===
+        if (!isUploading) {
+            switch (state) {
+                case IDLE:
+                    sendOled("CAN NANG:", buf, "", 3);
+                    if (w >= WEIGHT_THRESHOLD) {
+                        state = LOADING;
+                        stableT = xTaskGetTickCount();
                     }
-                }
-                break;
+                    break;
 
-            case STABLE:
-                sendOled("DA NHAN:", buf, "", 3);
-                if (fabsf(w - lastSentW) > dynTh && w >= WEIGHT_THRESHOLD) {
-                    state = LOADING;
-                    stableT = xTaskGetTickCount();
-                    Serial.println("[Scale] Vật dịch chuyển, đo lại...");
-                }
-                break;
+                case LOADING:
+                    sendOled("DOI CHUT...", buf, "", 3);
+                    if ((xTaskGetTickCount() - stableT) * portTICK_PERIOD_MS >= STABLE_MS) {
+                        if (w >= WEIGHT_THRESHOLD && fabsf(w - lastSentW) >= WEIGHT_RESEND_MIN) {
+                            WeightCapture wc = { .weight = w };
+                            xQueueSend(weightQueue, &wc, 0);
+                            lastSentW = w;
+                            state = STABLE;
+                        }
+                    }
+                    break;
 
-            case SHOW_RESULT:
-                // Màn hình giữ nguyên thông tin MQTT
-                // Nếu người dùng bỏ thêm đồ ăn vào cân trong lúc đang xem kết quả:
-                if (fabsf(w - lastSentW) > dynTh && w >= WEIGHT_THRESHOLD) {
-                    state = LOADING;
-                    stableT = xTaskGetTickCount();
-                    Serial.println("[Scale] Bỏ thêm vật, đo lại...");
-                }
-                if (hasFoodResult) {
-    oledFoodNameScroll(
-        currentFood.name,
-        currentFood.weightGram,
-        currentFood.calories
-    );
-}
-                break;
+                case STABLE:
+                    // Đang ở bước này, Camera sẽ làm việc, Scale im lặng
+                    break;
+
+                case SHOW_RESULT:
+                    if (fabsf(w - lastSentW) > dynTh && w >= WEIGHT_THRESHOLD) {
+                        state = LOADING;
+                        stableT = xTaskGetTickCount();
+                    }
+                    if (hasFoodResult) {
+                        oledFoodNameScroll(currentFood.name, currentFood.weightGram, currentFood.calories);
+                    }
+                    break;
+            }
         }
 
         // Thoát khỏi SHOW_RESULT và reset OLED khi nhấc đĩa thức ăn ra
@@ -793,6 +819,8 @@ state = SHOW_RESULT;
             if ((xTaskGetTickCount() - zeroT) * portTICK_PERIOD_MS >= ZERO_RESET_MS) {
                 if (state != IDLE || lastSentW != 0.0f) {
                     lastSentW = 0; refW = 0; state = IDLE;
+                    isUploading = false;   // Dọn dẹp cờ
+                    hasFoodResult = false; // Dọn dẹp kết quả cũ
                     Serial.println("[Scale] Rỗng → IDLE");
                     sendOled("SAN SANG", "0.0 g", "", 2);
                 }
@@ -800,7 +828,6 @@ state = SHOW_RESULT;
         } else {
             zeroT = xTaskGetTickCount();
         }
-
         vTaskDelay(pdMS_TO_TICKS(50)); // 20 Hz
     }
     vTaskDelete(nullptr);
@@ -816,45 +843,51 @@ static void taskCameraHttp(void* pv) {
     for (;;) {
         if (xQueueReceive(weightQueue, &wc, portMAX_DELAY) != pdTRUE) continue;
 
+        isUploading = true;    // KHOÁ MÀN HÌNH: Ép taskScale không được đè chữ lên
+        hasFoodResult = false; // Xóa kết quả chữ chạy cũ
+
         Serial.printf("\n[CamHTTP] === Pipeline bắt đầu: %.1f g ===\n", wc.weight);
 
-        EventBits_t bits = xEventGroupWaitBits(sysEvents, EVT_WIFI_OK,
-                                               pdFALSE, pdFALSE, pdMS_TO_TICKS(5000));
+        EventBits_t bits = xEventGroupWaitBits(sysEvents, EVT_WIFI_OK, pdFALSE, pdFALSE, pdMS_TO_TICKS(5000));
         if (!(bits & EVT_WIFI_OK)) {
-            Serial.println("[CamHTTP] WiFi chưa sẵn sàng, bỏ qua");
-            sendOled("LOI MANG", "WiFi chua san sang", "", 1);
+            sendOled("LOI MANG", "Kiem tra WiFi", "", 1);
+            isUploading = false;
             continue;
         }
 
-        sendOled("BUOC 1/3", "Dang chup anh...", "", 1);
+        sendOled("--- TRANG THAI ---", "DANG CHUP ANH...", "", 1);
         camera_fb_t* fb = cameraCapture();
         if (!fb) {
-            sendOled("LOI CAMERA", "Khong lay duoc anh", "", 1);
+            sendOled("LOI CAMERA", "Hay thu lai", "", 1);
+            isUploading = false;
             continue; 
         }
         digitalWrite(BUZZER_PIN, HIGH);
-        vTaskDelay(pdMS_TO_TICKS(100)); // Kêu bíp trong 0.1 giây (100ms)
+        vTaskDelay(pdMS_TO_TICKS(100));
         digitalWrite(BUZZER_PIN, LOW);
         
-
         bool ok2 = false, ok3 = false;
 
-        sendOled("BUOC 2/3", "Ket noi server...", "", 1);
+        sendOled("--- TRANG THAI ---", "KET NOI AI...", "", 1);
         ok2 = httpsEnsureConnected(httpsClient);
         if (!ok2) {
-            sendOled("LOI HTTPS", "Khong ket noi duoc", "", 1);
+            sendOled("LOI KET NOI", "Server dang ban", "", 1);
+            isUploading = false;
             goto cleanup;
         }
 
-        sendOled("BUOC 3/3", "Dang gui len AI...", "", 1);
+        sendOled("--- TRANG THAI ---", "DANG PHAN TICH...", "", 1);
         ok3 = httpPost(httpsClient, fb, wc.weight);
         if (ok3) {
             Serial.println("[CamHTTP] Gửi thành công ✓ — chờ MQTT...");
-            sendOled("DA GUI!", "Cho AI phan tich...", "", 1);
+            sendOled("--- TRANG THAI ---", "CHO KET QUA...", "", 1);
+            // KHÔNG set isUploading = false ở đây. 
+            // Cứ để treo chữ "CHO KET QUA..." cho đến khi MQTT trả về (taskScale sẽ lo việc tắt)
         } else {
             Serial.println("[CamHTTP] Gửi thất bại");
             sendOled("LOI SERVER", "Thu lai sau...", "", 1);
             httpsClient.stop(); 
+            isUploading = false;
         }
 
         cleanup:
@@ -937,6 +970,7 @@ void setup() {
     if (wifiConnect()) {
         xEventGroupSetBits(sysEvents, EVT_WIFI_OK);
         Serial.printf("[Setup] WiFi OK — IP: %s\n", WiFi.localIP().toString().c_str());
+        configTime(0, 0, "pool.ntp.org", "time.nist.gov");
     } else {
         Serial.println("[Setup] WiFi thất bại lần đầu — taskMonitor sẽ retry");
     }
